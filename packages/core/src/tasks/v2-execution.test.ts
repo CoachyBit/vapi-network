@@ -1173,6 +1173,85 @@ describe("hosted EIP-712 consent", () => {
     );
     expect(f.rpc.sendRawTransaction).not.toHaveBeenCalled();
   });
+  describe("consent expiry bounds", () => {
+    async function withExpiry(expiry: bigint, split = false, cutoff?: bigint) {
+      const f = await consentFixture(split);
+      const signed = (await f.client.signV2()) as { typedData: { message: { expiry: string } } };
+      f.client.signV2.mockClear();
+      signed.typedData.message.expiry = expiry.toString();
+      if (cutoff !== undefined) {
+        // The award cutoff is the earliest milestone deadline minus MIN_WORK_TIME.
+        const read = f.rpc.readContract.getMockImplementation()!;
+        f.rpc.readContract.mockImplementation(async (call) =>
+          call.functionName === "MIN_WORK_TIME"
+            ? BigInt(Date.parse(DEADLINE) / 1000) - cutoff
+            : read(call),
+        );
+      }
+      return {
+        f,
+        run: () => f.execute({ ...f.input, write: undefined, consent: f.consent }),
+      };
+    }
+
+    it("signs an award consent that lasts 24 hours", async () => {
+      const { f, run } = await withExpiry(NOW_SECONDS + 86_400n);
+      await expect(run()).resolves.toMatchObject({ ok: true, kind: "consent" });
+      expect(f.typedSign).toHaveBeenCalledOnce();
+    });
+
+    it("signs an award consent that ends at the award cutoff, before 24 hours", async () => {
+      const { run } = await withExpiry(NOW_SECONDS + 7_200n, false, NOW_SECONDS + 7_200n);
+      await expect(run()).resolves.toMatchObject({ ok: true, kind: "consent" });
+    });
+
+    it.each([
+      ["past the award cutoff", NOW_SECONDS + 7_201n, NOW_SECONDS + 7_200n],
+      ["beyond 24 hours and the clock allowance", NOW_SECONDS + 86_400n + 301n, undefined],
+      ["already expired", NOW_SECONDS, undefined],
+    ])("refuses an award consent %s", async (_case, expiry, cutoff) => {
+      const { f, run } = await withExpiry(expiry, false, cutoff);
+      await expect(run()).rejects.toMatchObject({ code: "v2_plan_mismatch" });
+      expect(f.typedSign).not.toHaveBeenCalled();
+    });
+
+    it("accepts an award consent at exactly 24 hours plus the clock allowance", async () => {
+      const { run } = await withExpiry(NOW_SECONDS + 86_400n + 300n);
+      await expect(run()).resolves.toMatchObject({ ok: true, kind: "consent" });
+    });
+
+    it("reads MIN_WORK_TIME for the award cutoff from the escrow clone", async () => {
+      const deadline = BigInt(Date.parse(DEADLINE) / 1000);
+      // The clone's MIN_WORK_TIME puts the cutoff at NOW + 2h; any other contract's would not.
+      const { f, run } = await withExpiry(NOW_SECONDS + 7_201n);
+      const read = f.rpc.readContract.getMockImplementation()!;
+      f.rpc.readContract.mockImplementation(async (call) =>
+        call.functionName === "MIN_WORK_TIME"
+          ? call.address?.toLowerCase() === state.escrow.toLowerCase()
+            ? deadline - (NOW_SECONDS + 7_200n)
+            : 3_600n
+          : read(call),
+      );
+      await expect(run()).rejects.toMatchObject({
+        code: "v2_plan_mismatch",
+        message: "Consent signer, escrow, terms, nonce or expiry mismatch.",
+      });
+      expect(f.typedSign).not.toHaveBeenCalled();
+    });
+
+    it.each([NOW_SECONDS + 3_601n, NOW_SECONDS + 7_200n, NOW_SECONDS + 86_400n])(
+      "keeps split consent within one hour (expiry %s)",
+      async (expiry) => {
+        const { f, run } = await withExpiry(expiry, true);
+        await expect(run()).rejects.toMatchObject({
+          code: "v2_plan_mismatch",
+          message: "Consent signer, escrow, terms, nonce or expiry mismatch.",
+        });
+        expect(f.typedSign).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it("does not say nothing was signed when a consent may have been signed and uploaded", async () => {
     const f = await consentFixture();
     const consent = { ...f.input, write: undefined, consent: { action: "award-consent" } as const };

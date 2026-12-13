@@ -836,6 +836,35 @@ export async function isV2FundingAuthorizationExpiredUnused(
   );
 }
 
+/**
+ * The longest award consent vAPI issues to any caller (24 hours, to website sessions),
+ * never past the award cutoff. Bearer callers get a shorter one today.
+ */
+const AWARD_CONSENT_MAX_SECONDS = 86_400n;
+/** vAPI issues split consent for 30 minutes; one hour keeps room for clock differences. */
+const SPLIT_CONSENT_MAX_SECONDS = 3_600n;
+/** vAPI stamps a consent from its own latest block, which can be ahead of this RPC's. */
+const CONSENT_CLOCK_SKEW_SECONDS = 300n;
+
+/**
+ * The latest expiry an award consent may carry: 24 hours from the chain clock, plus a
+ * small allowance for the hosted block clock, and never past the award cutoff. The
+ * cutoff mirrors EscrowV2: the earliest milestone deadline minus MIN_WORK_TIME, both
+ * read from the verified clone.
+ */
+async function awardConsentLatestExpiry(target: VerifiedV2Target, now: bigint) {
+  if (!target.milestones.length)
+    return v2GuardFailure("The verified escrow has no milestones to bound award consent.");
+  const minimum = uint.parse(await v2Read(target.rpc, target.escrow, escrowV2Abi, "MIN_WORK_TIME"));
+  const earliest = target.milestones.reduce(
+    (first, m) => (m.deadline < first ? m.deadline : first),
+    target.milestones[0]!.deadline,
+  );
+  const cutoff = earliest - minimum;
+  const window = now + AWARD_CONSENT_MAX_SECONDS + CONSENT_CLOCK_SKEW_SECONDS;
+  return cutoff < window ? cutoff : window;
+}
+
 export async function verifyV2TypedData(
   target: VerifiedV2Target,
   intent: z.infer<typeof taskV2IntentSchema>,
@@ -900,12 +929,17 @@ export async function verifyV2TypedData(
     )
       return v2GuardFailure("Consent domain or schema differs from the verified escrow.");
     const m = typed.message;
+    const expiry = uint.parse(m.expiry);
+    const latestExpiry =
+      action.action === "award-consent"
+        ? await awardConsentLatestExpiry(target, block.timestamp)
+        : block.timestamp + SPLIT_CONSENT_MAX_SECONDS;
     if (
       !same(m.escrow, target.escrow) ||
       !same(m.worker ?? m.signer, signer) ||
       String(m.termsHash).toLowerCase() !== target.termsHash ||
-      uint.parse(m.expiry) <= block.timestamp ||
-      uint.parse(m.expiry) > block.timestamp + 3600n ||
+      expiry <= block.timestamp ||
+      expiry > latestExpiry ||
       uint.parse(m.nonce) !==
         uint.parse(await v2Read(target.rpc, target.escrow, escrowV2Abi, "consentNonces", [signer]))
     )
