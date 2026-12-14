@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ import {
   type AddAccountArgs,
 } from "./account-add.js";
 import {
+  agentAccessToken,
   AgentLinkError,
   agentSecretAccounts,
   type DeviceLinkStart,
@@ -311,7 +312,44 @@ describe("addAccount", () => {
     });
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(startDeviceLink).not.toHaveBeenCalled();
+    // The refresh outlives the caller that gave up. Join it so cleanup never races its files.
+    await agentAccessToken({
+      secrets,
+      wallets: store,
+      wallet: "main",
+      fetchImpl,
+      now: () => 3_600_000,
+    }).catch(() => undefined);
   }, 2_000);
+
+  it("sends no request when the agent credential lock directory cannot be created", async () => {
+    const { store, secrets } = await initializedStore();
+    await linkMainAccount(store, secrets);
+    const blocker = join(store.home, "not-a-directory");
+    await writeFile(blocker, "");
+    const startDeviceLink = vi.fn(async () => deviceStart());
+    const fetchImpl = vi.fn<typeof fetch>();
+
+    const result = await addAccount({
+      store,
+      secrets: { ...secrets, lockDirectory: join(blocker, "locks") },
+      name: "research",
+      apiBase: API_BASE,
+      env: {},
+      hostname: "Test Host",
+      now: () => 3_600_000,
+      fetchImpl,
+      startDeviceLink,
+    });
+
+    expect(result).toMatchObject({
+      created: true,
+      linked: false,
+      linkError: "The agent credential lock directory could not be created.",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(startDeviceLink).not.toHaveBeenCalled();
+  });
 
   it("passes the trusted bearer and per-day cap as the router allowance", async () => {
     const { store, secrets } = await initializedStore();
@@ -536,9 +574,10 @@ describe("addAccount", () => {
     await expect(result.completion).resolves.toEqual({ linked: true, owner: OWNER });
     await store.reload();
     expect(store.entry("research")?.link).toMatchObject({ owner: OWNER, label: "research" });
-    expect(JSON.parse(secrets.entries[agentSecretAccounts("research").tokens]!)).toEqual(
-      linkResult().tokens,
-    );
+    expect(JSON.parse(secrets.entries[agentSecretAccounts("research").tokens]!)).toEqual({
+      ...linkResult().tokens,
+      clientId: deviceStart().clientId,
+    });
   });
 
   it("passes session cancellation to background polling", async () => {
