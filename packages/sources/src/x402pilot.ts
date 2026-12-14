@@ -1,4 +1,13 @@
-import type { Listing, Source, SourceSearchOptions } from "@vapi-network/core";
+import {
+  getCanonicalX402Usdc,
+  SOLANA_DEVNET_CAIP2,
+  SOLANA_MAINNET_CAIP2,
+  SOLANA_MAINNET_USDC,
+  X402_SOLANA_MAINNET_CAIP2,
+  type Listing,
+  type Source,
+  type SourceSearchOptions,
+} from "@vapi-network/core";
 
 import {
   appendPath,
@@ -6,6 +15,7 @@ import {
   asRecord,
   asString,
   asStringArray,
+  type Fetch,
   type GuardedSourceOptions,
   queryMatches,
   sourceFetch,
@@ -13,29 +23,28 @@ import {
 
 export const DEFAULT_X402PILOT_BASE_URL = "https://apix402data.com";
 
-const BASE_MAINNET_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const POLYGON_MAINNET_USDC = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359";
-const ARBITRUM_MAINNET_USDC = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
-const SOLANA_MAINNET_USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-
-const USDC_BY_NETWORK: Readonly<Record<string, string>> = {
-  "eip155:8453": BASE_MAINNET_USDC,
-  "eip155:137": POLYGON_MAINNET_USDC,
-  "eip155:42161": ARBITRUM_MAINNET_USDC,
-  "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp": SOLANA_MAINNET_USDC,
-};
+export type X402PilotAttestationVerification = Readonly<{
+  verified: boolean;
+  kid?: string;
+  reason?: string;
+  claims?: Readonly<Record<string, unknown>>;
+}>;
 
 export type X402PilotSourceOptions = GuardedSourceOptions &
   Readonly<{
-    /** Base origin of the x402Pilot discovery engine (default: `https://apix402data.com`). */
+    /** Base origin of the x402Pilot discovery service (default: `https://apix402data.com`). */
     baseUrl?: string;
-    /** Network filter passed to discovery (`all`, `eip155:8453`, `solana`, etc.). */
+    /** Optional CAIP-2 network filter passed to discovery (`all`, `eip155:8453`, etc.). */
     network?: string;
-    /** Maximum verified providers returned per search (default: `25`). */
+    /** Maximum listings returned per search (default: `25`). */
     limit?: number;
-    /** Maximum acceptable USD quote passed to `/api/discover/verify-handshake` in `inspect()` (default: `10`). */
+    /** Maximum USD quote passed to `/api/discover/verify-handshake` in `inspect()` (default: `10`). */
     maxBudgetUsd?: number;
+    /** Optional clock override for deterministic attestation expiry checks. */
+    now?: () => Date;
   }>;
+
+type JwksKeyCache = Map<string, CryptoKey>;
 
 export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
   const baseUrl = options.baseUrl ?? DEFAULT_X402PILOT_BASE_URL;
@@ -43,10 +52,59 @@ export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
   const capabilitiesEndpoint = appendPath(baseUrl, "p");
   const marketReportEndpoint = appendPath(baseUrl, "api/discover/market-report");
   const verifyHandshakeEndpoint = appendPath(baseUrl, "api/discover/verify-handshake");
+  const jwksEndpoint = appendPath(baseUrl, ".well-known/x402pilot-jwks.json");
   const fetchImpl = sourceFetch(options);
   const networkFilter = options.network ?? "all";
   const limit = options.limit ?? 25;
   const maxBudgetUsd = options.maxBudgetUsd ?? 10;
+  const nowFn = options.now ?? (() => new Date());
+
+  let cachedJwksPromise: Promise<JwksKeyCache | null> | null = null;
+
+  function loadJwks(): Promise<JwksKeyCache | null> {
+    if (cachedJwksPromise === null) {
+      cachedJwksPromise = fetchJwksKeys(jwksEndpoint, fetchImpl).then((cache) => {
+        if (cache === null) {
+          cachedJwksPromise = null;
+        }
+        return cache;
+      });
+    }
+    return cachedJwksPromise;
+  }
+
+  async function verifyItemAttestation(
+    record: Record<string, unknown> | undefined,
+    resourceUrl: string,
+  ): Promise<X402PilotAttestationVerification | undefined> {
+    const rawAttestation = extractRawAttestation(record);
+    if (rawAttestation === undefined) {
+      return undefined;
+    }
+    const keys = await loadJwks();
+    return verifyX402PilotAttestation(rawAttestation, resourceUrl, keys, nowFn());
+  }
+
+  async function mapProvidersWithVerification(
+    rawItems: readonly unknown[],
+    sourceUrl: string,
+    searchOptions?: SourceSearchOptions,
+  ): Promise<Listing[]> {
+    const mapped = await Promise.all(
+      rawItems.map(async (rawItem) => {
+        const record = asRecord(rawItem);
+        const resource = asHttpResource(record?.url ?? record?.canonical_url ?? record?.resource);
+        if (record === undefined || resource === undefined) {
+          return undefined;
+        }
+        const attestation = await verifyItemAttestation(record, resource.url);
+        return mapX402PilotProvider(record, sourceUrl, searchOptions, attestation);
+      }),
+    );
+    return filterAndDedupeListings(
+      mapped.flatMap((listing) => (listing === undefined ? [] : [listing])),
+    );
+  }
 
   async function searchViaFreeDiscover(
     query: string | undefined,
@@ -76,12 +134,7 @@ export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
 
     const body = asRecord(await response.json());
     const rawProviders = collectDiscoverProviders(body);
-    return filterAndDedupeListings(
-      rawProviders.flatMap((item) => {
-        const listing = mapX402PilotProvider(item, discoverEndpoint.href, searchOptions);
-        return listing === undefined ? [] : [listing];
-      }),
-    );
+    return mapProvidersWithVerification(rawProviders, discoverEndpoint.href, searchOptions);
   }
 
   async function searchViaGatewayCatalog(
@@ -104,23 +157,24 @@ export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
 
     const body = asRecord(await response.json());
     const capabilities = Array.isArray(body?.capabilities) ? body.capabilities : [];
-    const mapped = capabilities.flatMap((cap) => {
+    const normalizedItems = capabilities.flatMap((cap) => {
       const record = asRecord(cap);
       if (record === undefined) return [];
-      const normalized = {
-        ...record,
-        url: asString(record.canonical_url) ?? asString(record.gateway_url),
-        method: asString(record.method) ?? "POST",
-        health_status: "verified_alive",
-        safety_status: "verified_safe",
-        verified_alive: true,
-      };
-      const listing = mapX402PilotProvider(normalized, url.href, searchOptions);
-      return listing === undefined ? [] : [listing];
+      return [
+        {
+          ...record,
+          url: asString(record.canonical_url) ?? asString(record.gateway_url),
+          method: asString(record.method) ?? "GET",
+          health_status: asString(record.health_status) ?? "verified_alive",
+          safety_status: asString(record.safety_status) ?? "verified_safe",
+          verified_alive: typeof record.verified_alive === "boolean" ? record.verified_alive : true,
+        },
+      ];
     });
 
-    return filterAndDedupeListings(
-      mapped.filter((listing) =>
+    const mapped = await mapProvidersWithVerification(normalizedItems, url.href, searchOptions);
+    return mapped
+      .filter((listing) =>
         queryMatches(
           query,
           listing.resource.url,
@@ -128,8 +182,8 @@ export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
           listing.description,
           listing.metadata,
         ),
-      ),
-    ).slice(0, limit);
+      )
+      .slice(0, limit);
   }
 
   async function searchViaMarketReport(
@@ -153,22 +207,22 @@ export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
       ...(Array.isArray(body?.providers) ? body.providers : []),
     ];
 
-    return filterAndDedupeListings(
-      candidates
-        .flatMap((item) => {
-          const listing = mapX402PilotProvider(item, marketReportEndpoint.href, searchOptions);
-          return listing === undefined ? [] : [listing];
-        })
-        .filter((listing) =>
-          queryMatches(
-            query,
-            listing.resource.url,
-            listing.name,
-            listing.description,
-            listing.metadata,
-          ),
+    const mapped = await mapProvidersWithVerification(
+      candidates,
+      marketReportEndpoint.href,
+      searchOptions,
+    );
+    return mapped
+      .filter((listing) =>
+        queryMatches(
+          query,
+          listing.resource.url,
+          listing.name,
+          listing.description,
+          listing.metadata,
         ),
-    ).slice(0, limit);
+      )
+      .slice(0, limit);
   }
 
   return {
@@ -213,8 +267,131 @@ export function x402pilotSource(options: X402PilotSourceOptions = {}): Source {
       }
 
       const body = asRecord(await response.json());
-      return mapX402PilotHandshake(body, url.href) ?? null;
+      const resource = asHttpResource(body?.url);
+      const attestation =
+        body !== undefined && resource !== undefined
+          ? await verifyItemAttestation(body, resource.url)
+          : undefined;
+      return mapX402PilotHandshake(body, url.href, attestation) ?? null;
     },
+  };
+}
+
+export async function verifyX402PilotAttestation(
+  rawAttestation: unknown,
+  expectedResourceUrl: string,
+  jwksKeys: ReadonlyMap<string, CryptoKey> | null,
+  now: Date = new Date(),
+): Promise<X402PilotAttestationVerification> {
+  const attestation = asRecord(rawAttestation);
+  if (attestation === undefined) {
+    return { verified: false, reason: "malformed_attestation" };
+  }
+
+  const kid = asString(attestation.kid);
+  const alg = asString(attestation.alg);
+  const payloadB64u = asString(attestation.payload_b64u);
+  const sigB64u = asString(attestation.sig_b64u);
+
+  if (alg !== "EdDSA" || payloadB64u === undefined || sigB64u === undefined) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "unsupported_or_missing_signature_fields",
+    };
+  }
+
+  if (jwksKeys === null || jwksKeys.size === 0) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "jwks_unavailable",
+    };
+  }
+
+  const key = kid !== undefined ? jwksKeys.get(kid) : undefined;
+  if (key === undefined) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "unknown_kid",
+    };
+  }
+
+  const payloadBytes = decodeBase64Url(payloadB64u);
+  const sigBytes = decodeBase64Url(sigB64u);
+  if (payloadBytes === undefined || sigBytes === undefined || sigBytes.byteLength !== 64) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "invalid_base64url_encoding",
+    };
+  }
+
+  let signatureValid: boolean;
+  try {
+    signatureValid = await globalThis.crypto.subtle.verify("Ed25519", key, sigBytes, payloadBytes);
+  } catch {
+    signatureValid = false;
+  }
+
+  if (!signatureValid) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "invalid_signature",
+    };
+  }
+
+  let claims: Record<string, unknown> | undefined;
+  try {
+    claims = asRecord(JSON.parse(new TextDecoder().decode(payloadBytes)));
+  } catch {
+    claims = undefined;
+  }
+
+  if (claims === undefined) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "invalid_claims_json",
+    };
+  }
+
+  const subject = asString(claims.sub);
+  if (subject !== expectedResourceUrl) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "subject_mismatch",
+      claims,
+    };
+  }
+
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const exp = asFiniteNumber(claims.exp);
+  const iat = asFiniteNumber(claims.iat);
+  if (exp !== undefined && exp <= nowSeconds) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "attestation_expired",
+      claims,
+    };
+  }
+  if (iat !== undefined && iat > nowSeconds + 60) {
+    return {
+      verified: false,
+      ...(kid === undefined ? {} : { kid }),
+      reason: "attestation_not_yet_valid",
+      claims,
+    };
+  }
+
+  return {
+    verified: true,
+    ...(kid === undefined ? {} : { kid }),
+    claims,
   };
 }
 
@@ -222,28 +399,27 @@ export function mapX402PilotProvider(
   value: unknown,
   sourceUrl: string,
   searchOptions?: SourceSearchOptions,
+  attestation?: X402PilotAttestationVerification,
 ): Listing | undefined {
   const item = asRecord(value);
   const resource = asHttpResource(item?.url ?? item?.canonical_url ?? item?.resource);
   if (item === undefined || resource === undefined) return undefined;
 
   const safetyStatus = asString(item.safety_status);
-  if (safetyStatus !== undefined && isUnsafeStatus(safetyStatus)) {
-    return undefined;
-  }
-
   const healthStatus = asString(item.health_status);
   const verifiedAlive = typeof item.verified_alive === "boolean" ? item.verified_alive : undefined;
+  const qualityVerified =
+    typeof item.quality_verified === "boolean" ? item.quality_verified : undefined;
+
   const isOutage =
-    verifiedAlive === false ||
-    (healthStatus !== undefined && isOutageStatus(healthStatus));
+    verifiedAlive === false || (healthStatus !== undefined && isOutageStatus(healthStatus));
   if (isOutage && searchOptions?.includeOutage !== true) {
     return undefined;
   }
 
-  const qualityVerified =
-    typeof item.quality_verified === "boolean" ? item.quality_verified : undefined;
-  if (qualityVerified === false && searchOptions?.includeUnverified === false) {
+  const isUnsafe = safetyStatus !== undefined && isUnsafeStatus(safetyStatus);
+  const isUnverified = qualityVerified === false || isUnsafe || attestation?.verified === false;
+  if (isUnverified && searchOptions?.includeUnverified !== true) {
     return undefined;
   }
 
@@ -251,12 +427,15 @@ export function mapX402PilotProvider(
   const description = asString(item.description) ?? resource.description;
   const methods = asStringArray(item.methods);
   const method = (asString(item.method) ?? methods?.[0])?.toUpperCase();
-  const networks = asStringArray(item.networks) ?? [];
-  const primaryNetwork = networks[0] ?? asString(item.network);
+
+  const rawNetworks = collectCoreNetworks(asStringArray(item.networks), asString(item.network));
+  const primaryNetwork = rawNetworks[0];
   const priceUsd = asFiniteNumber(item.price_usd);
   const atomicPrice = priceUsd !== undefined ? usdToAtomicUsdc(priceUsd) : asString(item.price);
 
-  const qualityGrade = asString(item.quality_grade);
+  const signedClaims = attestation?.verified === true ? attestation.claims : undefined;
+  const qualityGrade = asString(signedClaims?.grade) ?? asString(item.quality_grade);
+  const effectiveSafety = asString(signedClaims?.safety) ?? safetyStatus;
   const qualityScore = asFiniteNumber(item.quality_score);
   const measuredMs = asFiniteNumber(item.measured_ms);
   const uptimePct = asFiniteNumber(item.uptime_pct);
@@ -264,13 +443,13 @@ export function mapX402PilotProvider(
   const capabilityGroup = asString(item.capability_group);
   const tags = buildTags(capabilityGroup, capabilityId, qualityGrade);
 
-  const payToMap = asRecord(item.pay_to);
-  const facilitatorsMap = asRecord(item.facilitators);
-  const accepts = buildAccepts(networks, atomicPrice, payToMap);
+  const payToMap = filterCoreNetworkRecord(asRecord(item.pay_to));
+  const facilitatorsMap = filterCoreNetworkRecord(asRecord(item.facilitators));
+  const accepts = buildAccepts(rawNetworks, atomicPrice, payToMap);
 
   const health: Record<string, unknown> = {
     status: healthStatus ?? (verifiedAlive === true ? "verified_alive" : "unknown"),
-    ...(safetyStatus === undefined ? {} : { safetyStatus }),
+    ...(effectiveSafety === undefined ? {} : { safetyStatus: effectiveSafety }),
     ...(verifiedAlive === undefined ? {} : { verifiedAlive }),
     ...(measuredMs === undefined ? {} : { measuredMs }),
     ...(uptimePct === undefined ? {} : { uptimePct }),
@@ -279,7 +458,7 @@ export function mapX402PilotProvider(
   const metadata: Record<string, unknown> = {
     engine: "x402Pilot",
     ...(priceUsd === undefined ? {} : { priceUsd }),
-    ...(networks.length === 0 ? {} : { networks }),
+    ...(rawNetworks.length === 0 ? {} : { networks: rawNetworks }),
     ...(qualityGrade === undefined ? {} : { qualityGrade }),
     ...(qualityScore === undefined ? {} : { qualityScore }),
     ...(qualityVerified === undefined ? {} : { qualityVerified }),
@@ -287,14 +466,13 @@ export function mapX402PilotProvider(
     ...(capabilityGroup === undefined ? {} : { capabilityGroup }),
     ...(tags === undefined ? {} : { tags }),
     health,
+    ...(attestation === undefined ? {} : { attestation }),
     ...(payToMap === undefined ? {} : { payTo: payToMap }),
     ...(facilitatorsMap === undefined ? {} : { facilitators: facilitatorsMap }),
-    ...(asRecord(item.quality_checks) === undefined
-      ? {}
-      : { qualityChecks: item.quality_checks }),
+    ...(asRecord(item.quality_checks) === undefined ? {} : { qualityChecks: item.quality_checks }),
     ...(asRecord(item.purchase_protection) === undefined
       ? {}
-      : { purchaseProtection: item.purchase_protection }),
+      : { purchaseProtection: sanitizePurchaseProtection(asRecord(item.purchase_protection)) }),
     ...(asRecord(item.example_body) !== undefined
       ? { exampleBody: item.example_body }
       : asRecord(item.example_params) !== undefined
@@ -322,49 +500,54 @@ export function mapX402PilotProvider(
   };
 }
 
+/**
+ * Map a `/api/discover/verify-handshake` response for `inspect()`.
+ * Exact lookups intentionally return the listing even when x402Pilot marks it
+ * unsafe, unverified, offline, or non-compliant, exposing those signals in `metadata`.
+ */
 export function mapX402PilotHandshake(
   value: unknown,
   sourceUrl: string,
+  attestation?: X402PilotAttestationVerification,
 ): Listing | undefined {
   const body = asRecord(value);
   const resource = asHttpResource(body?.url);
   if (body === undefined || resource === undefined) return undefined;
 
-  if (body.error !== undefined) {
+  if (asString(body.error) === "not_found") {
     return undefined;
   }
 
   const safeToPay = typeof body.safe_to_pay === "boolean" ? body.safe_to_pay : undefined;
   const validUsdcRail =
     typeof body.valid_usdc_rail === "boolean" ? body.valid_usdc_rail : undefined;
-  const livePriceUsd =
-    asFiniteNumber(body.live_price_usd) ??
-    asFiniteNumber(asRecord(body.purchase_protection)?.pinned_max_price_usd);
-
-  // If the remote URL is neither a valid x402 USDC endpoint nor quotes a live 402 price, treat as unknown.
-  if (safeToPay === false && validUsdcRail === false && livePriceUsd === undefined) {
-    return undefined;
-  }
-
   const protection = asRecord(body.purchase_protection);
-  const networks = asStringArray(protection?.pinned_networks) ?? asStringArray(body.networks) ?? [];
-  const primaryNetwork = networks[0] ?? asString(body.network);
-  const payToMap = asRecord(protection?.pinned_pay_to) ?? asRecord(body.pay_to);
-  const atomicPrice = livePriceUsd !== undefined ? usdToAtomicUsdc(livePriceUsd) : undefined;
-  const accepts = buildAccepts(networks, atomicPrice, payToMap);
+  const livePriceUsd =
+    asFiniteNumber(body.live_price_usd) ?? asFiniteNumber(protection?.pinned_max_price_usd);
 
+  const rawNetworks = collectCoreNetworks(
+    asStringArray(protection?.pinned_networks) ?? asStringArray(body.networks),
+    asString(body.network),
+  );
+  const primaryNetwork = rawNetworks[0];
+  const payToMap = filterCoreNetworkRecord(
+    asRecord(protection?.pinned_pay_to) ?? asRecord(body.pay_to),
+  );
+  const atomicPrice = livePriceUsd !== undefined ? usdToAtomicUsdc(livePriceUsd) : undefined;
+  const accepts = buildAccepts(rawNetworks, atomicPrice, payToMap);
+
+  const signedClaims = attestation?.verified === true ? attestation.claims : undefined;
   const capabilityId = asString(body.capability_id);
-  const qualityGrade = asString(body.quality_grade);
+  const qualityGrade = asString(signedClaims?.grade) ?? asString(body.quality_grade);
   const qualityScore = asFiniteNumber(body.quality_score);
   const qualityVerified =
     typeof body.quality_verified === "boolean" ? body.quality_verified : undefined;
-  const safetyStatus = asString(body.safety_status);
+  const safetyStatus = asString(signedClaims?.safety) ?? asString(body.safety_status);
   const settlementGuarantee = asString(body.settlement_guarantee);
-  const withinBudget =
-    typeof body.within_budget === "boolean" ? body.within_budget : undefined;
-  const payToMatches =
-    typeof body.pay_to_matches === "boolean" ? body.pay_to_matches : undefined;
+  const withinBudget = typeof body.within_budget === "boolean" ? body.within_budget : undefined;
+  const payToMatches = typeof body.pay_to_matches === "boolean" ? body.pay_to_matches : undefined;
   const qualityChecks = asRecord(body.quality_checks);
+  const probeError = asString(body.error);
 
   const name =
     asString(body.title) ??
@@ -372,7 +555,7 @@ export function mapX402PilotHandshake(
   const description =
     asString(body.description) ??
     (qualityGrade !== undefined && livePriceUsd !== undefined
-      ? `x402Pilot handshake-verified endpoint (Grade ${qualityGrade}, $${livePriceUsd} USDC)`
+      ? `x402Pilot handshake-inspected endpoint (Grade ${qualityGrade}, $${livePriceUsd} USDC)`
       : undefined);
   const tags = buildTags(undefined, capabilityId, qualityGrade);
 
@@ -383,12 +566,13 @@ export function mapX402PilotHandshake(
     ...(validUsdcRail === undefined ? {} : { validUsdcRail }),
     ...(payToMatches === undefined ? {} : { payToMatches }),
     ...(withinBudget === undefined ? {} : { withinBudget }),
+    ...(probeError === undefined ? {} : { error: probeError }),
   };
 
   const metadata: Record<string, unknown> = {
     engine: "x402Pilot",
     ...(livePriceUsd === undefined ? {} : { priceUsd: livePriceUsd }),
-    ...(networks.length === 0 ? {} : { networks }),
+    ...(rawNetworks.length === 0 ? {} : { networks: rawNetworks }),
     ...(capabilityId === undefined ? {} : { capabilityId }),
     ...(qualityGrade === undefined ? {} : { qualityGrade }),
     ...(qualityScore === undefined ? {} : { qualityScore }),
@@ -396,9 +580,12 @@ export function mapX402PilotHandshake(
     ...(settlementGuarantee === undefined ? {} : { settlementGuarantee }),
     ...(tags === undefined ? {} : { tags }),
     health,
+    ...(attestation === undefined ? {} : { attestation }),
     ...(payToMap === undefined ? {} : { payTo: payToMap }),
     ...(qualityChecks === undefined ? {} : { qualityChecks }),
-    ...(protection === undefined ? {} : { purchaseProtection: protection }),
+    ...(protection === undefined
+      ? {}
+      : { purchaseProtection: sanitizePurchaseProtection(protection) }),
   };
 
   return {
@@ -417,6 +604,126 @@ export function mapX402PilotHandshake(
     metadata,
     provenance: [{ source: "x402pilot", sourceUrl, ref: resource.url }],
   };
+}
+
+function resolveCoreUsdcAsset(network: string): string | undefined {
+  const canonical = getCanonicalX402Usdc(network);
+  if (canonical !== undefined) {
+    return canonical.usdc;
+  }
+  if (network === SOLANA_MAINNET_CAIP2 || network === X402_SOLANA_MAINNET_CAIP2) {
+    return SOLANA_MAINNET_USDC;
+  }
+  return undefined;
+}
+
+function isCoreListedNetwork(network: string): boolean {
+  return resolveCoreUsdcAsset(network) !== undefined || network === SOLANA_DEVNET_CAIP2;
+}
+
+function collectCoreNetworks(
+  networks: readonly string[] | undefined,
+  fallbackNetwork: string | undefined,
+): string[] {
+  const candidates = [
+    ...(networks ?? []),
+    ...(fallbackNetwork === undefined ? [] : [fallbackNetwork]),
+  ];
+  const seen = new Set<string>();
+  const supported: string[] = [];
+  for (const network of candidates) {
+    if (!isCoreListedNetwork(network) || seen.has(network)) continue;
+    seen.add(network);
+    supported.push(network);
+  }
+  return supported;
+}
+
+function filterCoreNetworkRecord(
+  record: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (record === undefined) return undefined;
+  const entries = Object.entries(record).filter(([network]) => isCoreListedNetwork(network));
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function sanitizePurchaseProtection(
+  protection: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (protection === undefined) return undefined;
+  const pinnedNetworks = asStringArray(protection.pinned_networks)?.filter(isCoreListedNetwork);
+  const pinnedPayTo = filterCoreNetworkRecord(asRecord(protection.pinned_pay_to));
+  return {
+    ...protection,
+    ...(pinnedNetworks === undefined ? {} : { pinned_networks: pinnedNetworks }),
+    ...(pinnedPayTo === undefined ? {} : { pinned_pay_to: pinnedPayTo }),
+  };
+}
+
+function extractRawAttestation(
+  record: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (record === undefined) return undefined;
+  return (
+    asRecord(record.attestation) ?? asRecord(asRecord(record.purchase_protection)?.attestation)
+  );
+}
+
+async function fetchJwksKeys(jwksUrl: URL, fetchImpl: Fetch): Promise<JwksKeyCache | null> {
+  try {
+    const response = await fetchImpl(jwksUrl, {
+      method: "GET",
+      headers: { accept: "application/json" },
+    });
+    if (!response.ok) {
+      return null;
+    }
+    const body = asRecord(await response.json());
+    const keys = Array.isArray(body?.keys) ? body.keys : [];
+    const imported: JwksKeyCache = new Map();
+    for (const rawKey of keys) {
+      const jwk = asRecord(rawKey);
+      const kid = asString(jwk?.kid);
+      const kty = asString(jwk?.kty);
+      const crv = asString(jwk?.crv);
+      const x = asString(jwk?.x);
+      if (kid === undefined || kty !== "OKP" || crv !== "Ed25519" || x === undefined) {
+        continue;
+      }
+      try {
+        const cryptoKey = await globalThis.crypto.subtle.importKey(
+          "jwk",
+          { kty: "OKP", crv: "Ed25519", x },
+          { name: "Ed25519" },
+          false,
+          ["verify"],
+        );
+        imported.set(kid, cryptoKey);
+      } catch {
+        // Ignore non-importable JWK entries while retaining valid sibling keys.
+      }
+    }
+    return imported;
+  } catch {
+    return null;
+  }
+}
+
+function decodeBase64Url(input: string): Uint8Array<ArrayBuffer> | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) {
+    return undefined;
+  }
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padLength = (4 - (normalized.length % 4)) % 4;
+  if (normalized.length % 4 === 1) {
+    return undefined;
+  }
+  const binary = globalThis.atob(normalized + "=".repeat(padLength));
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
 }
 
 function collectDiscoverProviders(body: Record<string, unknown> | undefined): unknown[] {
@@ -454,8 +761,9 @@ function buildAccepts(
   if (atomicAmount === undefined) return [];
   const entries: Record<string, unknown>[] = [];
   for (const network of networks) {
+    if (!isCoreListedNetwork(network)) continue;
     const payTo = asString(payToMap?.[network]);
-    const asset = USDC_BY_NETWORK[network];
+    const asset = resolveCoreUsdcAsset(network);
     if (payTo === undefined && asset === undefined) continue;
     entries.push({
       scheme: "exact",
