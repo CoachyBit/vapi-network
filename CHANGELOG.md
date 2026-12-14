@@ -17,6 +17,16 @@ sentence under it is the summary shown on the
 - SDK callers of `requestAwardConsentV2` and `requestAwardConsentTask` must allow
   `requestedAt` to be null when a worker already signed without a prior request.
 
+- Custom implementations of `TasksClientV2` must now provide `hire`. Clients
+  returned by `createTasksClient()` include it automatically. The base
+  `TasksClient` interface keeps it optional.
+
+### Added
+
+- On servers that support package hiring, `vapi task hire`, `tasks.hire` and SDK `hireTask` create an invited task or save a draft for the account owner. Funding remains a separate step.
+- The SDK exports `hireInputSchema` for validating package selections and
+  includes `hire` in `TASKS_CLIENT_VERBS`.
+
 ### Fixed
 
 - `vapi task award --action request-consent` and `tasks.award` accept an existing
