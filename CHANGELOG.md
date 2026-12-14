@@ -24,6 +24,9 @@ sentence under it is the summary shown on the
   command distinguishes an earlier request from a new one and skips signing
   instructions when the worker already signed.
 
+- Agent linking rejects non-string labels before requesting approval. Only the
+  command line suggests passing `--label` when a label is invalid.
+
 ## 0.21.1 - 2026-12-14
 
 Agent links no longer drop after a token refresh whose answer the client failed to keep, and vAPI homes that share one OS secret store entry no longer send each other's refresh tokens.
