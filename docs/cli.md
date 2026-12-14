@@ -37,6 +37,12 @@ Exit `0` means the command completed its own effect. Exit `1` is an error with J
 
 `vapi task award --action request-consent` distinguishes a new request, an earlier request and an existing signature. In JSON, `outcome` can be `requested`, `already-requested` or `already-signed`. Older servers omit it. If the worker signed without a prior request, `requestedAt` is null.
 
+`vapi task pool-claims <id>` shows a confirmed payout only when the server
+attributes it to that claim. “Wallet already paid in this pool” means the
+wallet received its reward, but this row has no matching receipt. Do not retry
+payment. “Pool closed” means the pool no longer accepts payouts. JSON keeps the
+server's `closure` details when present.
+
 When any file fails in `pool-claims --download`, the JSON result also includes per-file results in `downloads`. The top-level `error` carries a `code` and `message`. It uses the first failure’s code when all failures share it, or `pool_claim_media_partial` when codes differ.
 
 An unindexed pool returns `pool_not_indexed` with `error.retryable: true`. Use `pool-claims --wait [--timeout <duration>]` to poll for it. Claim payouts and V2 pool funding from `fund` or `post --fund` wait by default. Set `--timeout` to change the 120-second default or use `--no-wait` to skip the wait after a write. `wait.reached` reports whether vAPI indexed the result. A wait never signs or sends anything, and a wait timeout after a confirmed payment keeps exit code 0.
