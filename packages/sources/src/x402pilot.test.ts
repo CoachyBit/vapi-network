@@ -6,7 +6,7 @@ import {
 } from "@vapi-network/core";
 import { describe, expect, it, vi } from "vitest";
 
-import { x402pilotSource } from "./x402pilot.js";
+import { mapX402PilotProvider, x402pilotSource } from "./x402pilot.js";
 
 const TEST_NOW = new Date("2026-12-12T18:00:00.000Z");
 const TEST_NOW_SEC = Math.floor(TEST_NOW.getTime() / 1000);
@@ -246,6 +246,20 @@ describe("x402Pilot source", () => {
 
     const withOutage = await source.search("api", { includeOutage: true });
     expect(withOutage.map((item) => item.resource.url)).toEqual(["https://offline.example/api"]);
+  });
+
+  it.each([
+    [undefined, "quarantined"],
+    ["verified_safe", "quarantined"],
+    ["quarantined", "verified_safe"],
+  ])("respects both catalogue (%s) and signed (%s) flags in search", (raw, signed) => {
+    const item = { url: "https://service.example", safety_status: raw, quality_verified: true };
+    const source = "https://source.example";
+    const attestation = { verified: true, claims: { safety: signed } };
+    expect(mapX402PilotProvider(item, source, undefined, attestation)).toBeUndefined();
+    expect(
+      mapX402PilotProvider(item, source, { includeUnverified: true }, attestation),
+    ).toMatchObject({ metadata: { health: { safetyStatus: "quarantined" } } });
   });
 
   it("never hides an exact inspect() reference even when trust, rail, or signature checks fail", async () => {

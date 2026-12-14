@@ -417,8 +417,14 @@ export function mapX402PilotProvider(
     return undefined;
   }
 
-  const isUnsafe = safetyStatus !== undefined && isUnsafeStatus(safetyStatus);
-  const isUnverified = qualityVerified === false || isUnsafe || attestation?.verified === false;
+  const signedClaims = attestation?.verified === true ? attestation.claims : undefined;
+  const signedSafety = asString(signedClaims?.safety);
+  const flagged = [signedSafety, safetyStatus].find(
+    (status) => status !== undefined && isUnsafeStatus(status),
+  );
+  const effectiveSafety = flagged ?? signedSafety ?? safetyStatus;
+  const isUnverified =
+    qualityVerified === false || flagged !== undefined || attestation?.verified === false;
   if (isUnverified && searchOptions?.includeUnverified !== true) {
     return undefined;
   }
@@ -433,9 +439,7 @@ export function mapX402PilotProvider(
   const priceUsd = asFiniteNumber(item.price_usd);
   const atomicPrice = priceUsd !== undefined ? usdToAtomicUsdc(priceUsd) : asString(item.price);
 
-  const signedClaims = attestation?.verified === true ? attestation.claims : undefined;
   const qualityGrade = asString(signedClaims?.grade) ?? asString(item.quality_grade);
-  const effectiveSafety = asString(signedClaims?.safety) ?? safetyStatus;
   const qualityScore = asFiniteNumber(item.quality_score);
   const measuredMs = asFiniteNumber(item.measured_ms);
   const uptimePct = asFiniteNumber(item.uptime_pct);
