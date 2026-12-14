@@ -26,6 +26,7 @@ sentence under it is the summary shown on the
 - On servers that support package hiring, `vapi task hire`, `tasks.hire` and SDK `hireTask` create an invited task or save a draft for the account owner. Funding remains a separate step.
 - The SDK exports `hireInputSchema` for validating package selections and
   includes `hire` in `TASKS_CLIENT_VERBS`.
+- Pool verifiers can select a claim by ID with `vapi task claim <id> --claimant <addr> --claim <claimId>` or the optional `claim` field in MCP and SDK payouts. The executor checks the selected proof against the transaction before signing. This requires a server that accepts claim IDs.
 
 ### Fixed
 
